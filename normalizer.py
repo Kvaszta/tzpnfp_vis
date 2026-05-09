@@ -26,9 +26,7 @@ COLOR_SYNONYMS: dict[str, str] = {
     # Fehér árnyalatok
     "hófehér":      "fehér",
     "krémfehér":    "fehér",
-    "ekrü":         "fehér",
     "törtfehér":    "fehér",
-    "elefántcsont": "fehér",
     # Kék árnyalatok
     "sötétkék":     "kék",
     "tengerkék":    "kék",

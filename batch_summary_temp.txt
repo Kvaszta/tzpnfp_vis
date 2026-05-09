@@ -1,0 +1,10 @@
+--- ÁLTALÁNOS STATISZTIKA ---
+Top1_Status
+VARIÁCIÓ    68
+
+--- NEM MATCH OKOK ---
+--- VARIÁCIÓ OKOK ---
+Top1_Reason
+Ismert márka, de alacsony találati pontszám    68
+
+--- NÉHÁNY NEM MATCH PÉLDA ---
