@@ -20,6 +20,8 @@ import re
 import requests
 
 from brand_matcher import correct_brand, load_brands_from_qdrant
+from color_matcher import extract_color
+from size_matcher import extract_size_and_unit
 from config import OLLAMA_MODEL, OLLAMA_URL
 
 
@@ -204,5 +206,14 @@ def extract_query_params(raw_text: str) -> dict:
     # Brand post-processing: LLM tévesztésének javítása
     # Pl. "Baumacol" → "Baumit" (Qdrant cache + Substring/Fuzzy)
     result["brand"] = correct_brand(result.get("brand"), raw_text)
+    
+    # Szín kinyerése dedikált magyar szótárból (felülírja az LLM találatát a konzisztencia érdekében)
+    result["color"] = extract_color(raw_text)
+
+    # Méret és mértékegység determinisztikus kinyerése (felülírja az LLM hiányos adatait)
+    matched_size, matched_unit = extract_size_and_unit(raw_text)
+    if matched_size and matched_unit:
+        result["size"] = matched_size
+        result["unit"] = matched_unit
 
     return result

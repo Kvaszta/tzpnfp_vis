@@ -12,9 +12,9 @@ Döntési Mátrix:
   ┌──────────────────────────────────────────┬───────────┐
   │ Feltétel                                 │ Státusz   │
   ├──────────────────────────────────────────┼───────────┤
-  │ Vektor score < BASE_SCORE_THRESHOLD       │ NEM MATCH │
+  │ Vektor score < BASE_SCORE_THRESHOLD      │ NEM MATCH │
   │ LLM talált márkát ÉS nem egyezik         │ NEM MATCH │
-  │ Modellszám nincs substring ÉS ratio < 60  │ VARIÁCIÓ  │
+  │ Modellszám nincs substring ÉS ratio < 60 │ VARIÁCIÓ  │
   │ Márka OK, DE méret vagy szín eltér       │ VARIÁCIÓ  │
   │ Minden egyezik (vagy null az LLM-nél)    │ MATCH     │
   └──────────────────────────────────────────┴───────────┘
@@ -246,6 +246,7 @@ def _colors_match(query_color: str | None, payload_color: str | None) -> bool:
 def evaluate_candidate(
     candidate: ScoredPoint,
     normalized_query: dict,
+    raw_text: str = "",
 ) -> tuple[str, str, float]:
     """
     Egy Qdrant találatot értékel a döntési mátrix szabályai szerint.
@@ -260,9 +261,6 @@ def evaluate_candidate(
 
     # ── 0. Hard Filter: alacsony vektor hasonlóság ────────────────────────────────────
     if vector_score < BASE_SCORE_THRESHOLD:
-        query_brand_for_check = (normalized_query.get("brand") or "").strip().lower()
-        if query_brand_for_check and query_brand_for_check in _get_known_brands():
-            return "VARIÁCIÓ", "Ismert márka, de alacsony találati pontsszám", vector_score
         return "NEM MATCH", "Túl alacsony vektor hasonlóság", vector_score
 
     # ── 0.5. Anti-Generic Guardrail ──────────────────────────────────────────
@@ -303,14 +301,16 @@ def evaluate_candidate(
     payload_base_unit = payload.get("base_unit", "") or ""
     payload_name      = payload.get("name",      "") or ""
 
-    # ── 1. Hard Filter: Márka ütközés ─────────────────────────────────────────
-    if query_brand and payload_brand:
-        if query_brand.strip().lower() != payload_brand.strip().lower():
-            # Ha az adatbázisunkban ismert márkát keres valaki, az még
-            # márkaütközéskor sem lesz NEM MATCH, csak VARIÁCIÓ.
-            if query_brand.strip().lower() in _get_known_brands():
-                return "VARIÁCIÓ", f"Márka eltérés: kért '{query_brand}', talált '{payload_brand}'", vector_score
-            return "NEM MATCH", f"Elterő márka: '{payload_brand}'", vector_score
+    # ── 1. Hard Filter: Márkaütközés és Ismeretlen Márka ──────────────────────
+    if query_brand:
+        q_brand_lower = query_brand.strip().lower()
+        if q_brand_lower not in _get_known_brands():
+            return "NEM MATCH", f"Ismeretlen márka a keresésben: '{query_brand}'", vector_score
+            
+        if payload_brand:
+            p_brand_lower = payload_brand.strip().lower()
+            if q_brand_lower != p_brand_lower:
+                return "NEM MATCH", f"Márka eltérés: kért '{query_brand}', talált '{payload_brand}'", vector_score
 
     # ── Bónusz pontok gyűjtése ─────────────────────────────────────────────────
     bonus: float = 0.0
@@ -325,12 +325,15 @@ def evaluate_candidate(
     if not query_brand and payload_brand:
         reasons.append(f"Ismeretlen márka a keresésben (ajánlott: {payload_brand})")
     elif query_brand and not payload_brand:
-        reasons.append(f"Kért márka ({query_brand}), de a terméknek nincs márkája megadva")
+        # Ha a DB-ben a termékhez nincs márka regisztrálva, megnézzük, 
+        # hogy a nevében véletlenül nem szerepel-e. Ha igen, megmentjük a büntetéstől.
+        if query_brand.strip().lower() not in payload_name.lower():
+            reasons.append(f"Kért márka ({query_brand}), de a terméknek nincs márkája megadva")
 
     # ── 1.5. Modellszám vizsgálat (Smart Model Match) ────────────────────────
     # Prioritás 1: _clean_model-elt substring egyezés → +0.20, nincs hibaüzenet
-    # Prioritás 2: ha nincs substring ÉS fuzz.partial_ratio < 60 → VARIÁCIÓ
-    # Közbülső (60–99): sem bónusz, sem büntetés
+    # Prioritás 2: ha nincs substring ÉS fuzz.partial_ratio < 90 → VARIÁCIÓ
+    # Közbülső (90–99): sem bónusz, sem büntetés
     if query_model and payload_name:
         q_model_clean = _clean_model(query_model)
         p_name_clean  = _clean_model(payload_name)
@@ -339,9 +342,9 @@ def evaluate_candidate(
             # Pontos (cleaned) substring → erős egyezés, bónusz jár
             bonus += 0.20
         else:
-            # Fallback: fuzzy egyezés; csak nagyon gyenge esetben jelöljük hibának
+            # Fallback: fuzzy egyezés; modellszámnál szigorúnak kell lenni!
             partial = fuzz.partial_ratio(q_model_clean, p_name_clean)
-            if partial < 60:
+            if partial < 90:
                 reasons.append(f"Eltérő modellszám (kért: {query_model})")
 
     # ── 2. Soft Filter: Szín (Non-Punitive) ───────────────────────────────────
@@ -372,16 +375,19 @@ def evaluate_candidate(
     if query_product_name and payload_name:
         q_name_lower = query_product_name.lower()
         p_name_lower = payload_name.lower()
-        name_ratio = fuzz.token_set_ratio(q_name_lower, p_name_lower)
         
-        if name_ratio > 80:
+        # A token_set_ratio + partial_ratio kombináció túl engedékeny volt az 
+        # összetett szavaknál (pl. bidécsaptelep vs kádtöltő csaptelep).
+        # A szóközök eltávolításával (egybeírással) kiküszöböljük a tokenizer hibáit,
+        # ha a felhasználó vagy az LLM külön írta az összetett szót (pl. bidé csaptelep).
+        q_name_clean = q_name_lower.replace(" ", "")
+        p_name_clean = p_name_lower.replace(" ", "")
+        w_ratio = fuzz.WRatio(q_name_clean, p_name_clean)
+        
+        if w_ratio > 85:
             bonus += 0.10
-        elif name_ratio < 45:
-            # Ragozások miatti fals negatívok elkerülése (pl. vízszigetelés vs vízszigetelő)
-            # A partial_ratio megtalálja a szótövet (pl. vízszigetel)
-            partial = fuzz.partial_ratio(q_name_lower, p_name_lower)
-            if partial < 60:
-                reasons.append(f"Eltérő terméktípus (kért: {query_product_name})")
+        elif w_ratio < 80:
+            return "NEM MATCH", f"Eltérő terméktípus (kért: {query_product_name})", vector_score
 
     # ── Végső döntés ──────────────────────────────────────────────────────────
     final_score = vector_score + bonus
@@ -419,7 +425,7 @@ def run_search(raw_text: str, normalized_query: dict) -> list[dict]:
 
     evaluated: list[dict] = []
     for candidate in candidates:
-        status, reason, final_score = evaluate_candidate(candidate, normalized_query)
+        status, reason, final_score = evaluate_candidate(candidate, normalized_query, raw_text)
 
         if status == "NEM MATCH":
             continue  # Eldobjuk
